@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         X Tweet Copy
 // @namespace    https://github.com/tizee-tampermonkey-scripts/tampermonkey-tweet-copy
-// @version      1.2.8
+// @version      1.3.0
 // @description  Adds a "Copy" button to each tweet and article that copies the content along with its URL and shows a check mark animation upon success, preserving link URLs and styling. Quoted tweets are labeled separately instead of being merged with the main tweet.
 // @author       tizee
 // @icon         https://www.google.com/s2/favicons?sz=64&domain=x.com
@@ -55,13 +55,66 @@
     `);
 
     /**
-     * Finds the tweet container (article element with data-testid="tweet")
-     * for the given element.
+     * Finds the tweet container for the given element. X used to mark the
+     * container with data-testid="tweet"; the current layout only uses a
+     * plain article element.
      * @param {HTMLElement} element - The element to search from.
      * @returns {HTMLElement|null} The tweet container or null if not found.
      */
     function findTweetContainer(element) {
-        return element.closest('article[data-testid="tweet"]');
+        return element.closest('article');
+    }
+
+    /**
+     * Finds the tweet text blocks inside an article. The current layout no
+     * longer sets data-testid="tweetText"; the text block is a dir="auto"
+     * div. Author lines and the action bar do not use dir="auto".
+     * @param {HTMLElement} container - A tweet article or a quote card.
+     * @returns {HTMLElement[]} The text blocks.
+     */
+    function findTweetTextElements(container) {
+        const legacy = Array.from(container.querySelectorAll('[data-testid="tweetText"]'));
+        if (legacy.length) return legacy;
+
+        // A quote card is a div[role="link"] wrapper around its article. Scope
+        // those text blocks to the wrapper itself, not to the main article.
+        const quoteScope = container.matches('div[role="link"]') ? container : null;
+        const blocks = Array.from(container.querySelectorAll('div[dir="auto"]')).filter(el => {
+            if (!el.textContent.trim()) return false;
+            if (el.closest('[data-post-avatar], [role="group"], [data-engagement-action], [aria-hidden="true"]')) return false;
+            if (quoteScope) return el.closest('div[role="link"]') === quoteScope;
+            return el.closest('article') === container;
+        });
+
+        // Prefer the tweet text block over other dir="auto" content such as
+        // link preview titles. Fall back to every block if the class names
+        // change again.
+        const tweetBlocks = blocks.filter(el => {
+            const c = el.classList;
+            return (c.contains('text-body') || c.contains('text-lead')) &&
+                c.contains('font-normal') && c.contains('text-primary');
+        });
+        return tweetBlocks.length ? tweetBlocks : blocks;
+    }
+
+    /**
+     * Resolves the status URL of a tweet. The current layout wraps the article
+     * in a link element that carries the status path in data-href.
+     * @param {HTMLElement} article - The tweet container.
+     * @param {HTMLElement|null} exclude - Element whose status links are skipped.
+     * @returns {string} The status URL or empty string.
+     */
+    function findTweetUrl(article, exclude) {
+        const wrapper = article.closest('[data-href*="/status/"]');
+        const wrapperUrl = wrapper ? toXUrl(wrapper.getAttribute('data-href')) : '';
+        if (wrapperUrl) return wrapperUrl;
+
+        for (const a of article.querySelectorAll('a[href*="/status/"]')) {
+            if (exclude && exclude.contains(a)) continue;
+            const url = toXUrl(a.getAttribute('href') || a.href);
+            if (url) return url;
+        }
+        return '';
     }
 
     /**
@@ -71,10 +124,21 @@
      */
     function isArticle(container) {
         if (!container) return false;
-        // Must have both title and content elements
-        const hasTitle = container.querySelector('[data-testid="twitter-article-title"]') !== null;
-        const hasContent = container.querySelector('[data-testid="longformRichTextComponent"] > [data-contents="true"]') !== null;
-        return hasTitle && hasContent;
+
+        // Current layout: the article header and body have data-article-part
+        // markers and the body is rendered in a data-article-body-html block.
+        // Scope the check to this article so a quoted article is not mistaken
+        // for the main article.
+        const newTitle = container.querySelector('[data-article-part="title"]');
+        const newBody = container.querySelector('[data-article-body-html]');
+        if (newTitle && newBody &&
+            newTitle.closest('article') === container &&
+            newBody.closest('article') === container) return true;
+
+        // Legacy layout: title and content test ids.
+        const title = container.querySelector('[data-testid="twitter-article-title"]');
+        const content = container.querySelector('[data-testid="longformRichTextComponent"] > [data-contents="true"]');
+        return !!title && !!content;
     }
 
     /**
@@ -85,11 +149,16 @@
      * @returns {HTMLElement|null} The quoted tweet card or null if none.
      */
     function findQuotedTweetCard(container) {
+        // The current layout marks the quote card explicitly.
+        const embedded = container.querySelector('[data-slot="embedded-tweet-frame"]');
+        if (embedded) return embedded;
+
+        // Legacy layout: a quote card is a nested div[role="link"] with tweet
+        // author/text markers. Separate articles in the same timeline cell are
+        // replies in a thread, not quotes.
         const candidates = container.querySelectorAll('div[role="link"]');
         for (const el of candidates) {
-            // Discriminate quote cards from media/link-preview cards by the
-            // presence of nested tweet author/text markers.
-            if (el.querySelector('[data-testid="tweetText"], [data-testid="User-Name"]')) {
+            if (el.querySelector('[data-testid="tweetText"], [data-testid="User-Name"], article')) {
                 return el;
             }
         }
@@ -105,6 +174,35 @@
         if (!userNameEl) return '';
         const match = (userNameEl.innerText || '').match(/@[A-Za-z0-9_]+/);
         return match ? match[0] : '';
+    }
+
+    /**
+     * Extracts the @handle from a quoted tweet card. The current layout has no
+     * User-Name test id; the avatar alt text and profile link keep the handle.
+     * @param {HTMLElement} card - The quoted tweet card or article.
+     * @returns {string} The @handle or empty string.
+     */
+    function extractHandleFromCard(card) {
+        const legacy = extractHandle(card.querySelector('[data-testid="User-Name"]'));
+        if (legacy) return legacy;
+
+        const avatar = card.querySelector('.x-avatar img[alt^="@"], [data-post-avatar] img[alt^="@"]');
+        if (avatar) {
+            const match = (avatar.getAttribute('alt') || '').match(/@[A-Za-z0-9_]+/);
+            if (match) return match[0];
+        }
+
+        const profileLink = card.querySelector('[data-post-avatar] a[href^="/"]');
+        const handle = profileLink ? profileLink.getAttribute('href').split('/')[1] : '';
+        if (handle && handle !== 'i' && /^[A-Za-z0-9_]+$/.test(handle)) return `@${handle}`;
+
+        // Quote cards may show only a compact header with a status link.
+        const statusLink = card.querySelector('a[href*="/status/"]');
+        const statusHref = card.getAttribute('data-href') ||
+            (statusLink ? statusLink.getAttribute('href') : '');
+        const statusHandle = statusHref ? statusHref.split('/')[1] : '';
+        if (statusHandle && statusHandle !== 'i' && /^[A-Za-z0-9_]+$/.test(statusHandle)) return `@${statusHandle}`;
+        return '';
     }
 
     /**
@@ -147,6 +245,8 @@
     function processTextElements(elements) {
         return elements.map(el => {
             const clone = el.cloneNode(true);
+            // New layout adds a "Show more" button inside the text block.
+            clone.querySelectorAll('button, [role="button"]').forEach(el => el.remove());
             clone.querySelectorAll('a').forEach(a => {
                 if (a.href) a.textContent = resolveAnchorUrl(a);
             });
@@ -228,7 +328,24 @@
      */
     function findQuotedUrl(quoteCard, mainUrl) {
         const link = quoteCard.querySelector('a[href*="/status/"]');
-        if (link) return link.href;
+        if (link) {
+            const linkUrl = toXUrl(link.getAttribute('href') || link.href);
+            if (linkUrl && linkUrl !== mainUrl) return linkUrl;
+        }
+
+        // A quote card may carry its own data-href.
+        const ownHref = quoteCard.getAttribute('data-href');
+        const ownUrl = toXUrl(ownHref);
+        if (ownUrl && ownUrl !== mainUrl) return ownUrl;
+
+        // The current layout marks the quoted article's wrapper with data-href.
+        // Only read it from an article: an old-style quote card may be nested
+        // under the main tweet's wrapper, which points at the main tweet.
+        if (quoteCard.tagName === 'ARTICLE') {
+            const wrapper = quoteCard.closest('[data-href*="/status/"]');
+            const wrapperUrl = wrapper ? toXUrl(wrapper.getAttribute('data-href')) : '';
+            if (wrapperUrl && wrapperUrl !== mainUrl) return wrapperUrl;
+        }
 
         // Firefox runs userscripts in a sandbox where DOM nodes are Xray
         // wrappers that hide page-set expandos such as React's fiber key.
@@ -300,16 +417,19 @@
             // Handle article content
             if (isLongArticle) {
                 // Extract title
-                const titleEl = tweetContainer.querySelector('[data-testid="twitter-article-title"]');
+                const titleEl = tweetContainer.querySelector('[data-article-part="title"], [data-testid="twitter-article-title"]');
                 const title = titleEl ? titleEl.innerText : '';
                 console.debug('[Tweet Copy] titleEl:', titleEl, 'title:', title);
 
                 // Extract content - traverse child elements to preserve formatting
-                const contentEl = tweetContainer.querySelector('[data-testid="longformRichTextComponent"] > [data-contents="true"]');
+                const contentEl = tweetContainer.querySelector('[data-article-body-html]') ||
+                    tweetContainer.querySelector('[data-testid="longformRichTextComponent"] > [data-contents="true"]');
                 console.debug('[Tweet Copy] contentEl:', contentEl);
 
                 if (contentEl) {
                     const contentClone = contentEl.cloneNode(true);
+                    // Remove page styling that is not article content.
+                    contentClone.querySelectorAll('style, script').forEach(el => el.remove());
                     // Replace each anchor's visible text with its full URL.
                     contentClone.querySelectorAll('a').forEach(a => {
                         if (a.href) {
@@ -341,11 +461,7 @@
                     console.debug('[Tweet Copy] contentText:', contentText);
 
                     // Get article URL
-                    let articleUrl = '';
-                    const linkEl = tweetContainer.querySelector('a[href*="/status/"]');
-                    if (linkEl && linkEl.href) {
-                        articleUrl = linkEl.href;
-                    }
+                    const articleUrl = findTweetUrl(tweetContainer);
 
                     const copyHTML = `<strong>${title}</strong><br><br><pre><code>${contentHTML}</code></pre><br><br><strong>Article URL:</strong> <a href="${articleUrl}">${articleUrl}</a>`;
                     const copyText = `${title}\n\n\`\`\`\n${contentText}\n\`\`\`\n\nArticle URL: ${articleUrl}`;
@@ -380,10 +496,10 @@
             // from the main tweet instead of being merged together.
             const quoteCard = findQuotedTweetCard(tweetContainer);
 
-            // Split tweetText elements into the main tweet and the quoted tweet.
-            const allTextElements = Array.from(tweetContainer.querySelectorAll('[data-testid="tweetText"]'));
+            // Split text elements into the main tweet and the quoted tweet.
+            const allTextElements = findTweetTextElements(tweetContainer);
             const mainTextElements = allTextElements.filter(el => !quoteCard || !quoteCard.contains(el));
-            const quotedTextElements = quoteCard ? allTextElements.filter(el => quoteCard.contains(el)) : [];
+            const quotedTextElements = quoteCard ? findTweetTextElements(quoteCard) : [];
 
             console.debug('[Tweet Copy] main:', mainTextElements.length, 'quoted:', quotedTextElements.length);
 
@@ -402,13 +518,9 @@
                 mainText += `\n\n${cardUrl}`;
             }
 
-            // Retrieve the main tweet URL. The first status link belongs to the
-            // main tweet; quoted cards do not expose a status anchor.
-            let tweetUrl = '';
-            const linkEl = tweetContainer.querySelector('a[href*="/status/"]');
-            if (linkEl && linkEl.href) {
-                tweetUrl = linkEl.href;
-            }
+            // Retrieve the main tweet URL. Skip links inside a quoted card
+            // that is nested in the main article.
+            const tweetUrl = findTweetUrl(tweetContainer, quoteCard);
 
             // Build the base payload for the main tweet.
             let copyHTML = `<pre><code>${mainHTML}</code></pre>`;
@@ -420,7 +532,7 @@
                 let quotedHTML = quoted.html;
                 let quotedText = quoted.text;
 
-                const quotedHandle = extractHandle(quoteCard.querySelector('[data-testid="User-Name"]'));
+                const quotedHandle = extractHandleFromCard(quoteCard);
                 const quotedLabel = quotedHandle ? `Quoted ${quoted.kind} from ${quotedHandle}` : `Quoted ${quoted.kind}`;
 
                 const quotedUrl = findQuotedUrl(quoteCard, tweetUrl);
@@ -462,8 +574,11 @@
                 .catch(err => console.error('Failed to copy tweet text:', err));
         });
 
-        // Append the button to the action group.
-        groupEl.appendChild(copyBtn);
+        // Append the button to the right hand cluster of the action group when
+        // the current layout provides one, so the layout stays balanced.
+        const rightCluster = Array.from(groupEl.children).reverse().find(
+            el => el.classList.contains('shrink-0') && el.classList.contains('items-center'));
+        (rightCluster || groupEl).appendChild(copyBtn);
     }
 
     /**
