@@ -20,7 +20,7 @@ No build, lint, or test commands exist.
 Manual smoke test, the only behavioral verification:
 
 1. Load the edited script in Tampermonkey or Violentmonkey, then reload a logged-in x.com tab.
-2. Test a normal tweet, a tweet with image(s), a tweet with a video, a tweet with a link-preview card, a quoted tweet with media, and a long-form article.
+2. Test a normal tweet, a tweet with image(s), a tweet with a video, a tweet with a link-preview card, a quoted tweet with media, a long-form article, and a `/photo/N` detail page where the opened image is rendered in the viewer outside the tweet article.
 3. Click the copy button and paste into both a rich-text editor and a plain-text editor. Verify the main text, media links, URLs, quote separation, and the 1.5 s checkmark. Image links should use `pbs.twimg.com`; video links should resolve to `video.twimg.com` or an X `/video/N` page.
 4. Check the DevTools console for `[Tweet Copy]` diagnostics, warnings, and `Failed to copy` errors.
 
@@ -45,11 +45,12 @@ X markup changes often and the script deliberately supports both the current lay
 - Tweet text: legacy `[data-testid="tweetText"]` when present; otherwise `div[dir="auto"]` blocks filtered by the `text-body`/`text-lead`, `font-normal`, and `text-primary` class tokens. Blocks are scoped to the correct article or quote card. If no class-token match remains, the code falls back to every non-excluded block.
 - Long article: current `[data-article-part="title"]` plus `[data-article-body-html]`; legacy `twitter-article-title` plus `longformRichTextComponent`.
 - Quoted tweet: current `[data-slot="embedded-tweet-frame"]`; legacy nested `div[role="link"]` that contains tweet markers. Separate articles in a timeline cell are replies, not quotes.
-- Tweet URL: wrapper `[data-href*="/status/"]` first, then a status anchor. Links inside a quoted card must be excluded from the main tweet URL.
+- Tweet URL: wrapper `[data-href*="/status/"]` first, then a status anchor. `toStatusUrl` strips a trailing `/photo/N` or `/video/N`. Links inside a quoted card must be excluded from the main tweet URL.
 - Quoted URL: status anchor or `data-href` first, then a walk up React fiber props looking for `link` and `tweet` objects.
 - External links: X stores t.co redirects in `href`; `resolveAnchorUrl` recovers the full destination from the anchor text when possible.
 - Link previews: X removes the trailing URL from tweet text when it renders a card. `findCardUrl` re-adds the card URL unless the same link is already in the text.
 - Media: images come from photo anchors, `tweetPhoto`, and `pbs.twimg.com/media/` URLs; videos come from `<video>` or `<source>` URLs. A blob-only video falls back to the X `/video/N` page. Avatars, link-card images, and quote-card media are excluded from the main block.
+- Photo detail pages: on `/status/<id>/photo/<n>`, the opened image lives in a viewer carousel outside the tweet article. `findPhotoViewerMedia` reads the carousel, current slide, dialog, or visible image fallback and merges it by media ID. It runs only when the copied tweet ID matches the photo URL, so quoted tweets and replies do not inherit the viewer image.
 
 Quoted content must stay separate from the main tweet. `findTweetTextElements` and `findTweetUrl` implement that separation. Do not collapse quote text into the main block. `findMediaLinks` keeps quoted media out of the main media list and still emits a quoted media block when the quoted tweet has no text.
 

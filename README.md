@@ -6,6 +6,7 @@ A userscript that adds a "Copy" button to each tweet on X (formerly Twitter), al
 - Adds a "Copy" button to each tweet.
 - Copies the tweet text, attached image/video links, and its URL to the clipboard.
 - Keeps quoted tweet content and media in a separate block.
+- Includes the opened photo on `/photo/N` detail pages.
 - Displays a check mark animation upon successful copying.
 
 ## Installation

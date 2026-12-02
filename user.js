@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         X Tweet Copy
 // @namespace    https://github.com/tizee-tampermonkey-scripts/tampermonkey-tweet-copy
-// @version      1.4.0
+// @version      1.4.1
 // @description  Adds a "Copy" button to each tweet and article that copies the content, link URLs, attached image/video links, and the post URL, then shows a check mark animation. Quoted tweets are labeled separately instead of being merged with the main tweet.
 // @author       tizee
 // @icon         https://www.google.com/s2/favicons?sz=64&domain=x.com
@@ -106,12 +106,12 @@
      */
     function findTweetUrl(article, exclude) {
         const wrapper = article.closest('[data-href*="/status/"]');
-        const wrapperUrl = wrapper ? toXUrl(wrapper.getAttribute('data-href')) : '';
+        const wrapperUrl = wrapper ? toStatusUrl(wrapper.getAttribute('data-href')) : '';
         if (wrapperUrl) return wrapperUrl;
 
         for (const a of article.querySelectorAll('a[href*="/status/"]')) {
             if (exclude && exclude.contains(a)) continue;
-            const url = toXUrl(a.getAttribute('href') || a.href);
+            const url = toStatusUrl(a.getAttribute('href') || a.href);
             if (url) return url;
         }
         return '';
@@ -385,6 +385,130 @@
     }
 
     /**
+     * Returns a stable key for a media URL. The same photo can appear with
+     * different size parameters in the article and the photo viewer.
+     * @param {string} url - Media URL.
+     * @returns {string}
+     */
+    function mediaKey(url) {
+        const match = String(url || '').match(/\/media\/([A-Za-z0-9_-]+)/);
+        return match ? match[1] : String(url || '');
+    }
+
+    /**
+     * Appends media entries that are not already present by media key.
+     * @param {{kind: string, url: string}[]} target - Existing media list.
+     * @param {{kind: string, url: string}[]} extra - Media to merge.
+     */
+    function mergeMedia(target, extra) {
+        const seen = new Set(target.map(item => mediaKey(item.url)));
+        for (const item of extra) {
+            const key = mediaKey(item.url);
+            if (seen.has(key)) continue;
+            seen.add(key);
+            target.push(item);
+        }
+    }
+
+    /**
+     * Collects the opened photo on a /status/<id>/photo/<n> page. X renders
+     * that image in a carousel or dialog outside the tweet article, so the
+     * normal article scan cannot see it. The viewer must belong to the tweet
+     * being copied; otherwise a quoted tweet on the same page would inherit
+     * the viewer image.
+     * @param {string} tweetUrl - URL of the tweet being copied.
+     * @returns {{kind: string, url: string}[]}
+     */
+    function findPhotoViewerMedia(tweetUrl) {
+        const match = location.pathname.match(/\/status\/(\d+)\/photo\/(\d+)/);
+        if (!match) return [];
+        const statusId = match[1];
+        if (!tweetUrl.includes(`/status/${statusId}`)) return [];
+        const photoIndex = parseInt(match[2], 10) - 1;
+
+        const media = [];
+        const seen = new Set();
+        const add = value => {
+            const url = normalizeMediaUrl(value);
+            if (!url || !/pbs\.twimg\.com\/media\//.test(url)) return;
+            const key = mediaKey(url);
+            if (seen.has(key)) return;
+            seen.add(key);
+            media.push({ kind: 'Image', url });
+        };
+
+        // The photo viewer exposes every slide in a carousel. Prefer a list
+        // outside an article so a quoted tweet's carousel does not win.
+        const listSelector =
+            '[role="dialog"] [aria-roledescription="carousel"] [role="list"], ' +
+            '[aria-modal="true"] [aria-roledescription="carousel"] [role="list"], ' +
+            '[data-testid="swipe-to-dismiss"] [aria-roledescription="carousel"] [role="list"], ' +
+            '[role="dialog"] [role="list"][style*="transform"], ' +
+            '[aria-modal="true"] [role="list"][style*="transform"], ' +
+            '[data-testid="swipe-to-dismiss"] [role="list"][style*="transform"], ' +
+            '[aria-roledescription="carousel"] [role="list"], ' +
+            '[role="list"][style*="transform"]';
+        const lists = Array.from(document.querySelectorAll(listSelector));
+        const list = lists.find(el => !el.closest('article')) || lists[0];
+        if (list) {
+            list.querySelectorAll(':scope > [role="listitem"]').forEach(item => {
+                const img = item.querySelector('img[src*="pbs.twimg.com/media/"]');
+                if (img) {
+                    add(pickImageUrl(img));
+                    return;
+                }
+                const bg = item.querySelector('[style*="background-image"]');
+                if (bg) {
+                    const bgMatch = (bg.getAttribute('style') || '').match(
+                        /url\(["']?(https:\/\/pbs\.twimg\.com\/media\/[^"')]+)/
+                    );
+                    if (bgMatch) add(bgMatch[1]);
+                }
+            });
+        }
+
+        // Single-photo layouts may have no carousel list.
+        if (!media.length) {
+            const currentImages = Array.from(document.querySelectorAll(
+                '[role="listitem"]:not([aria-hidden="true"]) img[src*="pbs.twimg.com/media/"], ' +
+                '[role="listitem"][tabindex="-1"] img[src*="pbs.twimg.com/media/"], ' +
+                '[role="dialog"] img[src*="pbs.twimg.com/media/"], ' +
+                '[aria-modal="true"] img[src*="pbs.twimg.com/media/"], ' +
+                '[data-testid="sheetDialog"] img[src*="pbs.twimg.com/media/"]'
+            ));
+            const current = currentImages.find(img => !img.closest('article')) || currentImages[0];
+            if (current) add(pickImageUrl(current));
+        }
+
+        // Last DOM fallback: the largest visible media image outside an
+        // article. Sidebar tweets and replies keep their own article.
+        if (!media.length) {
+            let best = null;
+            let bestArea = 0;
+            document.querySelectorAll('img[src*="pbs.twimg.com/media/"]').forEach(img => {
+                if (img.closest('article')) return;
+                const rect = img.getBoundingClientRect();
+                if (rect.width < 120 || rect.height < 120) return;
+                const area = rect.width * rect.height;
+                if (area > bestArea) {
+                    best = img;
+                    bestArea = area;
+                }
+            });
+            if (best) add(pickImageUrl(best));
+        }
+
+        // Metadata is a single-photo fallback; it points at the first photo
+        // even when the URL opens /photo/2 or later.
+        if (!media.length && photoIndex === 0) {
+            const meta = document.querySelector('meta[property="og:image"], meta[name="twitter:image"]');
+            if (meta) add(meta.getAttribute('content'));
+        }
+
+        return media;
+    }
+
+    /**
      * Formats media links for the rich-text clipboard payload.
      * @param {{kind: string, url: string}[]} media - Media links.
      * @returns {string}
@@ -473,6 +597,16 @@
         }
         if (!/(^|\.)(x|twitter)\.com$/.test(url.hostname)) return '';
         return `https://x.com${url.pathname}${url.search}`;
+    }
+
+    /**
+     * Normalizes a status URL and strips the /photo/N or /video/N suffix that
+     * media overlay anchors add.
+     * @param {string} value - Absolute URL or root-relative path.
+     * @returns {string}
+     */
+    function toStatusUrl(value) {
+        return toXUrl(value).replace(/\/(?:photo|video)\/\d+(?=$|[?#])/, '');
     }
 
     /**
@@ -703,8 +837,10 @@
             const tweetUrl = findTweetUrl(tweetContainer, quoteCard);
 
             // Media attached to the main tweet. Exclude the quote card so its
-            // media stays inside the quoted block.
+            // media stays inside the quoted block. On a /photo/N page the
+            // opened image lives in a viewer outside the article.
             const mainMedia = findMediaLinks(tweetContainer, quoteCard, tweetUrl);
+            mergeMedia(mainMedia, findPhotoViewerMedia(tweetUrl));
 
             // Build the base payload for the main tweet.
             let copyHTML = `<pre><code>${mainHTML}</code></pre>`;
