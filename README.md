@@ -1,10 +1,11 @@
 # X Tweet Copy
 
-A userscript that adds a "Copy" button to each tweet on X (formerly Twitter), allowing you to copy the tweet text along with its URL. Upon successful copying, a check mark animation is displayed.
+A userscript that adds a "Copy" button to each tweet on X (formerly Twitter), allowing you to copy the tweet text, attached image or video links, and its URL. Upon successful copying, a check mark animation is displayed.
 
 ## Features
 - Adds a "Copy" button to each tweet.
-- Copies the tweet text and its URL to the clipboard.
+- Copies the tweet text, attached image/video links, and its URL to the clipboard.
+- Keeps quoted tweet content and media in a separate block.
 - Displays a check mark animation upon successful copying.
 
 ## Installation
@@ -14,7 +15,7 @@ A userscript that adds a "Copy" button to each tweet on X (formerly Twitter), al
 ## Usage
 1. Navigate to any tweet on X (https://x.com/).
 2. Click the "Copy" button next to the tweet.
-3. The tweet text and its URL will be copied to your clipboard.
+3. The tweet text, attached image/video links, and its URL will be copied to your clipboard.
 4. A check mark animation will briefly appear to confirm the copy.
 
 ## Customization

@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         X Tweet Copy
 // @namespace    https://github.com/tizee-tampermonkey-scripts/tampermonkey-tweet-copy
-// @version      1.3.0
-// @description  Adds a "Copy" button to each tweet and article that copies the content along with its URL and shows a check mark animation upon success, preserving link URLs and styling. Quoted tweets are labeled separately instead of being merged with the main tweet.
+// @version      1.4.0
+// @description  Adds a "Copy" button to each tweet and article that copies the content, link URLs, attached image/video links, and the post URL, then shows a check mark animation. Quoted tweets are labeled separately instead of being merged with the main tweet.
 // @author       tizee
 // @icon         https://www.google.com/s2/favicons?sz=64&domain=x.com
 // @downloadURL  https://raw.githubusercontent.com/tizee-tampermonkey-scripts/tampermonkey-tweet-copy/refs/heads/main/user.js
@@ -237,6 +237,176 @@
     }
 
     /**
+     * Normalizes a downloadable HTTP(S) URL. Returns empty string for blob:,
+     * data:, and other values that cannot be opened later.
+     * @param {string} value - Absolute or relative URL.
+     * @returns {string}
+     */
+    function normalizeMediaUrl(value) {
+        if (typeof value !== 'string' || !value) return '';
+        try {
+            const url = new URL(value, location.href);
+            return /^https?:$/.test(url.protocol) ? url.href : '';
+        } catch {
+            return '';
+        }
+    }
+
+    /**
+     * Returns the largest candidate from a srcset attribute.
+     * @param {string} srcset - The srcset attribute value.
+     * @returns {string}
+     */
+    function largestSrcsetUrl(srcset) {
+        let best = '';
+        let bestWidth = -1;
+        for (const candidate of (srcset || '').split(',')) {
+            const [url, descriptor] = candidate.trim().split(/\s+/);
+            if (!url) continue;
+            const width = parseInt(descriptor, 10) || 0;
+            if (width >= bestWidth) {
+                best = url;
+                bestWidth = width;
+            }
+        }
+        return best;
+    }
+
+    /**
+     * Picks the best image URL, including lazy-loaded srcset and data-src
+     * variants that the current layout may use instead of src.
+     * @param {HTMLImageElement} img - Image element inside a tweet.
+     * @returns {string}
+     */
+    function pickImageUrl(img) {
+        const candidates = [
+            largestSrcsetUrl(img.getAttribute('srcset')),
+            img.src,
+            img.currentSrc,
+            img.getAttribute('data-src'),
+        ];
+        for (const candidate of candidates) {
+            const url = normalizeMediaUrl(candidate);
+            if (url) return url;
+        }
+        return '';
+    }
+
+    /**
+     * Picks a direct video URL. X exposes HLS playback through blob: URLs in
+     * the current layout, so those are skipped and the caller falls back to
+     * the X media page.
+     * @param {HTMLVideoElement} video - Video element inside a tweet.
+     * @returns {string}
+     */
+    function pickVideoUrl(video) {
+        const candidates = [
+            video.currentSrc,
+            video.src,
+            ...Array.from(video.querySelectorAll('source[src]')).map(source => source.src),
+            ...['data-src', 'data-url', 'data-mp4', 'data-hls'].map(attr => video.getAttribute(attr)),
+        ];
+        for (const candidate of candidates) {
+            const url = normalizeMediaUrl(candidate);
+            if (!url) continue;
+            if (/(?:video\.twimg\.com|ext_tw_video|amplify_video|tweet_video)|\.(?:mp4|m3u8)(?:[?#]|$)/i.test(url)) {
+                return url;
+            }
+        }
+        return '';
+    }
+
+    /**
+     * Collects attached image and video links. Media inside the excluded
+     * element, avatars, and link preview cards are ignored. A video with only
+     * a blob: URL falls back to its X media page.
+     * @param {HTMLElement} container - Tweet, quote card, or article container.
+     * @param {HTMLElement|null} exclude - Nested quote card to skip.
+     * @param {string} fallbackUrl - Tweet URL used to build a video page link.
+     * @returns {{kind: string, url: string}[]}
+     */
+    function findMediaLinks(container, exclude, fallbackUrl) {
+        if (!container) return [];
+        const media = [];
+        const seen = new Set();
+        const add = (kind, value) => {
+            const url = normalizeMediaUrl(value);
+            if (!url || seen.has(url)) return;
+            seen.add(url);
+            media.push({ kind, url });
+        };
+        const excluded = el => !!exclude && exclude.contains(el);
+        const inAvatarOrCard = el =>
+            !!el.closest('[data-post-avatar], .x-avatar, [data-testid="card.wrapper"]');
+
+        const images = container.querySelectorAll(
+            'a[href*="/photo/"] img, [data-testid="tweetPhoto"] img, ' +
+            'img[src*="pbs.twimg.com/media/"], img[srcset*="pbs.twimg.com/media/"], ' +
+            'img[data-src*="pbs.twimg.com/media/"]'
+        );
+        images.forEach(img => {
+            if (excluded(img) || inAvatarOrCard(img)) return;
+            const url = pickImageUrl(img);
+            if (/pbs\.twimg\.com\/(?:media|ext_tw_video_thumb|amplify_video_thumb)\//.test(url)) {
+                add('Image', url);
+            }
+        });
+
+        let videoIndex = 0;
+        container.querySelectorAll('video').forEach(video => {
+            if (excluded(video)) return;
+            videoIndex += 1;
+
+            const directUrl = pickVideoUrl(video);
+            if (directUrl) {
+                add('Video', directUrl);
+                return;
+            }
+
+            const link = video.closest('a[href*="/video/"]');
+            const linkUrl = link ? toXUrl(link.getAttribute('href')) : '';
+            if (linkUrl) {
+                add('Video', linkUrl);
+            } else if (fallbackUrl) {
+                const base = fallbackUrl.split('?')[0].replace(/\/$/, '');
+                add('Video', `${base}/video/${videoIndex}`);
+            }
+        });
+
+        // Some layouts wrap a video in a link without a <video> element.
+        if (!media.some(item => item.kind === 'Video')) {
+            container.querySelectorAll('a[href*="/video/"]').forEach(link => {
+                if (excluded(link)) return;
+                add('Video', toXUrl(link.getAttribute('href')));
+            });
+        }
+
+        return media;
+    }
+
+    /**
+     * Formats media links for the rich-text clipboard payload.
+     * @param {{kind: string, url: string}[]} media - Media links.
+     * @returns {string}
+     */
+    function formatMediaHtml(media) {
+        if (!media.length) return '';
+        const items = media.map(item =>
+            `<a href="${item.url}">${item.kind}: ${item.url}</a>`);
+        return `<strong>Media:</strong><br>${items.join('<br>')}`;
+    }
+
+    /**
+     * Formats media links for the plain-text clipboard payload.
+     * @param {{kind: string, url: string}[]} media - Media links.
+     * @returns {string}
+     */
+    function formatMediaText(media) {
+        if (!media.length) return '';
+        return `Media:\n${media.map(item => `- ${item.kind}: ${item.url}`).join('\n')}`;
+    }
+
+    /**
      * Clones tweetText elements and rewrites anchors to their full URLs,
      * returning both HTML and plain-text representations.
      * @param {HTMLElement[]} elements - tweetText elements to process.
@@ -463,8 +633,18 @@
                     // Get article URL
                     const articleUrl = findTweetUrl(tweetContainer);
 
-                    const copyHTML = `<strong>${title}</strong><br><br><pre><code>${contentHTML}</code></pre><br><br><strong>Article URL:</strong> <a href="${articleUrl}">${articleUrl}</a>`;
-                    const copyText = `${title}\n\n\`\`\`\n${contentText}\n\`\`\`\n\nArticle URL: ${articleUrl}`;
+                    // Include the cover and inline media as links, since the
+                    // plain-text payload cannot carry <img> elements.
+                    const articleMedia = findMediaLinks(tweetContainer);
+                    const mediaHTML = formatMediaHtml(articleMedia);
+                    const mediaText = formatMediaText(articleMedia);
+
+                    const copyHTML = `<strong>${title}</strong><br><br><pre><code>${contentHTML}</code></pre>` +
+                        (mediaHTML ? `<br><br>${mediaHTML}` : '') +
+                        `<br><br><strong>Article URL:</strong> <a href="${articleUrl}">${articleUrl}</a>`;
+                    const copyText = `${title}\n\n\`\`\`\n${contentText}\n\`\`\`` +
+                        (mediaText ? `\n\n${mediaText}` : '') +
+                        `\n\nArticle URL: ${articleUrl}`;
 
                     // Create Blob items for HTML and plain text.
                     const blobHTML = new Blob([copyHTML], { type: 'text/html' });
@@ -522,23 +702,38 @@
             // that is nested in the main article.
             const tweetUrl = findTweetUrl(tweetContainer, quoteCard);
 
+            // Media attached to the main tweet. Exclude the quote card so its
+            // media stays inside the quoted block.
+            const mainMedia = findMediaLinks(tweetContainer, quoteCard, tweetUrl);
+
             // Build the base payload for the main tweet.
             let copyHTML = `<pre><code>${mainHTML}</code></pre>`;
             let copyText = `\`\`\`\n${mainText}\n\`\`\``;
+            if (mainMedia.length) {
+                copyHTML += `<br><br>${formatMediaHtml(mainMedia)}`;
+                copyText += `\n\n${formatMediaText(mainMedia)}`;
+            }
 
             // Append the quoted tweet or article as a clearly labeled, separate block.
             const quoted = quoteCard ? extractQuotedContent(quoteCard, quotedTextElements) : null;
-            if (quoted) {
-                let quotedHTML = quoted.html;
-                let quotedText = quoted.text;
+            const quotedUrl = quoteCard ? findQuotedUrl(quoteCard, tweetUrl) : '';
+            const quotedMedia = quoteCard ? findMediaLinks(quoteCard, null, quotedUrl) : [];
+            if (quoted || quotedMedia.length) {
+                let quotedHTML = quoted ? quoted.html : '';
+                let quotedText = quoted ? quoted.text : '';
 
                 const quotedHandle = extractHandleFromCard(quoteCard);
-                const quotedLabel = quotedHandle ? `Quoted ${quoted.kind} from ${quotedHandle}` : `Quoted ${quoted.kind}`;
+                const quotedLabel = quoted
+                    ? (quotedHandle ? `Quoted ${quoted.kind} from ${quotedHandle}` : `Quoted ${quoted.kind}`)
+                    : (quotedHandle ? `Quoted tweet from ${quotedHandle}` : 'Quoted tweet');
 
-                const quotedUrl = findQuotedUrl(quoteCard, tweetUrl);
+                if (quotedMedia.length) {
+                    quotedHTML += `${quotedHTML ? '<br><br>' : ''}${formatMediaHtml(quotedMedia)}`;
+                    quotedText += `${quotedText ? '\n\n' : ''}${formatMediaText(quotedMedia)}`;
+                }
                 if (quotedUrl) {
-                    quotedHTML += `<br><br><strong>Quoted URL:</strong> <a href="${quotedUrl}">${quotedUrl}</a>`;
-                    quotedText += `\n\nQuoted URL: ${quotedUrl}`;
+                    quotedHTML += `${quotedHTML ? '<br><br>' : ''}<strong>Quoted URL:</strong> <a href="${quotedUrl}">${quotedUrl}</a>`;
+                    quotedText += `${quotedText ? '\n\n' : ''}Quoted URL: ${quotedUrl}`;
                 }
 
                 copyHTML += `<br><br><strong>${quotedLabel}:</strong><blockquote>${quotedHTML}</blockquote>`;
